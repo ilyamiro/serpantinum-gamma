@@ -48,17 +48,30 @@ pub type Signal = (String, &'static str, HashMap<&'static str, Value<'static>>);
 
 /// Runs `change` and the schedule on the model, and returns the signals for what moved
 fn apply(model: &Shared, skip: Skip, change: impl FnOnce(&mut Model)) -> Vec<Signal> {
+    try_apply(model, skip, |model| {
+        change(model);
+        Ok(())
+    })
+    .expect("infallible change")
+}
+
+/// Fallible variant of [`apply`]: leaves the model untouched and emits no signals on error
+fn try_apply(
+    model: &Shared,
+    skip: Skip,
+    change: impl FnOnce(&mut Model) -> fdo::Result<()>,
+) -> fdo::Result<Vec<Signal>> {
     let now = clock::now();
     let mut model = lock(model);
     let mut before = State::capture(&model, &now);
     if let Some(signalled) = model.signalled {
         before.schedule = signalled;
     }
-    change(&mut model);
+    change(&mut model)?;
     model.apply_schedule(&now);
     let after = State::capture(&model, &now);
     model.signalled = Some(after.schedule);
-    signals(&before, &after, skip)
+    Ok(signals(&before, &after, skip))
 }
 
 /// Applies the schedule as time passes; called from the event loop
@@ -114,6 +127,13 @@ impl Handle {
         let signals = apply(&self.model, skip, change);
         self.wake.ping();
         send(&self.connection, signals).await;
+    }
+
+    async fn try_change(&self, skip: Skip<'_>, change: impl FnOnce(&mut Model) -> fdo::Result<()>) -> fdo::Result<()> {
+        let signals = try_apply(&self.model, skip, change)?;
+        self.wake.ping();
+        send(&self.connection, signals).await;
+        Ok(())
     }
 }
 
@@ -176,6 +196,61 @@ impl Relay {
 
     async fn update_gamma(&self, delta: f64) {
         self.change(false, |model, target| model.update(target, |c| c.with_gamma(c.gamma + delta))).await;
+    }
+
+    async fn reset(&self) {
+        self.change(false, |model, target| model.reset(target)).await;
+    }
+
+    /// Applies multiple output updates atomically in one lock and one compositor commit.
+    /// Each entry is `(output_name, mode, first, second)` where empty `output_name` targets `/`:
+    /// mode 0 = reset, mode 1 = manual (`first` = temperature), mode 2 = auto (`first` = day, `second` = night; 0 keeps current).
+    async fn apply(&self, entries: Vec<(String, u8, u16, u16)>) -> fdo::Result<()> {
+        self.handle
+            .try_change(Skip::Nothing, |model| {
+                let mut resolved = Vec::with_capacity(entries.len());
+                for (name, mode, first, second) in entries {
+                    let target = if name.is_empty() {
+                        Target::Root
+                    } else {
+                        match model.output_id(&name) {
+                            Some(id) => Target::Output(id),
+                            None => return Err(fdo::Error::Failed(format!("output {name} is not connected"))),
+                        }
+                    };
+                    if mode > 2 {
+                        return Err(fdo::Error::InvalidArgs(format!("unknown apply mode {mode}")));
+                    }
+                    resolved.push((target, mode, first, second));
+                }
+                for (target, mode, first, second) in resolved {
+                    match mode {
+                        0 => model.reset(target),
+                        1 => {
+                            model.update_plan(target, |plan| Plan { auto: false, ..plan });
+                            model.update(target, |c| c.with_temperature(first));
+                        }
+                        2 => {
+                            model.update_plan(target, |plan| Plan {
+                                auto: true,
+                                day_temperature: if first > 0 {
+                                    first.clamp(TEMP_MIN, TEMP_MAX)
+                                } else {
+                                    plan.day_temperature
+                                },
+                                night_temperature: if second > 0 {
+                                    second.clamp(TEMP_MIN, TEMP_MAX)
+                                } else {
+                                    plan.night_temperature
+                                },
+                            });
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(())
+            })
+            .await
     }
 
     #[zbus(property)]
@@ -275,6 +350,37 @@ impl ScheduleRelay {
 
     async fn clear_location(&self) {
         self.change(None, |model| model.schedule.location = None).await;
+    }
+
+    async fn set_plan(&self, auto: bool, day_temperature: u16, night_temperature: u16) {
+        let target = self.handle.target;
+        self.change(None, |model| {
+            model.update_plan(target, |plan| Plan {
+                auto,
+                day_temperature: if day_temperature > 0 {
+                    day_temperature.clamp(TEMP_MIN, TEMP_MAX)
+                } else {
+                    plan.day_temperature
+                },
+                night_temperature: if night_temperature > 0 {
+                    night_temperature.clamp(TEMP_MIN, TEMP_MAX)
+                } else {
+                    plan.night_temperature
+                },
+            });
+        })
+        .await;
+    }
+
+    async fn set_fallback(&self, day: u16, night: u16) -> fdo::Result<()> {
+        let day = minutes_of_day(day)?;
+        let night = minutes_of_day(night)?;
+        self.change(None, |model| {
+            model.schedule.fallback_day_start = day;
+            model.schedule.fallback_night_start = night;
+        })
+        .await;
+        Ok(())
     }
 
     #[zbus(property)]
@@ -475,5 +581,18 @@ mod tests {
             Skip::Schedule("/", "Auto"),
         );
         assert_eq!(summary(&signals), [("/outputs/eDP_1", SCHEDULE_INTERFACE, 1)]);
+    }
+
+    #[test]
+    fn try_apply_rolls_back_without_signalling_on_error() {
+        let mut inner = Model::default();
+        inner.add_output(1, "eDP-1".into());
+        let shared = Arc::new(Mutex::new(inner));
+        let err = try_apply(&shared, Skip::Nothing, |model| {
+            assert!(model.output_id("DP-9").is_none());
+            Err(fdo::Error::Failed("output DP-9 is not connected".into()))
+        });
+        assert!(err.is_err());
+        assert_eq!(lock(&shared).color(Target::Output(1)).unwrap().temperature, 6500);
     }
 }

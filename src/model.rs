@@ -119,6 +119,17 @@ impl Model {
         self.each(target, |_, plan| *plan = change(*plan));
     }
 
+    pub fn reset(&mut self, target: Target) {
+        self.each(target, |color, plan| {
+            *color = Color::default();
+            plan.auto = false;
+        });
+    }
+
+    pub fn output_id(&self, name: &str) -> Option<u32> {
+        self.outputs.iter().find(|(_, output)| output.name == name).map(|(&id, _)| id)
+    }
+
     /// On `/`: all outputs back to normal if all are inverted, otherwise all inverted
     pub fn toggle_inverted(&mut self, target: Target) {
         let Some(current) = self.color(target) else { return };
@@ -281,5 +292,35 @@ mod tests {
         assert_eq!(object_path("eDP-1"), "/outputs/eDP_1");
         assert_eq!(object_path("HDMI-A-1"), "/outputs/HDMI_A_1");
         assert_eq!(object_path("Virtual.1"), "/outputs/Virtual_1");
+    }
+
+    #[test]
+    fn reset_restores_neutral_color_and_stops_schedule() {
+        let mut model = two_outputs();
+        model.update(Target::Root, |c| Color {
+            inverted: true,
+            ..c.with_temperature(3500).with_brightness(0.7).with_gamma(1.2)
+        });
+        model.update_plan(Target::Root, |p| Plan { auto: true, ..p });
+
+        model.reset(Target::Output(1));
+        assert_eq!(model.color(Target::Output(1)).unwrap(), Color::default());
+        assert!(!model.plan(Target::Output(1)).unwrap().auto);
+        assert_eq!(model.color(Target::Output(2)).unwrap().temperature, 3500);
+        assert!(model.plan(Target::Output(2)).unwrap().auto);
+
+        model.reset(Target::Root);
+        assert_eq!(model.color(Target::Output(2)).unwrap(), Color::default());
+        assert!(!model.plan(Target::Output(2)).unwrap().auto);
+        assert_eq!(model.default, Color::default());
+        assert!(!model.default_plan.auto);
+    }
+
+    #[test]
+    fn output_id_finds_outputs_by_name() {
+        let model = two_outputs();
+        assert_eq!(model.output_id("eDP-1"), Some(1));
+        assert_eq!(model.output_id("HDMI-A-1"), Some(2));
+        assert_eq!(model.output_id("DP-1"), None);
     }
 }

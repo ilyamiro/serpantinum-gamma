@@ -13,9 +13,11 @@ The binary links only glibc.
 
 ```sh
 serpantinum-gamma start                                   # the daemon, in the background
+serpantinum-gamma running                                 # exit 0 if running, 1 otherwise
 serpantinum-gamma set --temperature 4000                  # every output
 serpantinum-gamma set -o eDP-1 --brightness 0.8           # one output
 serpantinum-gamma auto on --night 3500                    # follow the schedule
+serpantinum-gamma apply eDP-1=4000 HDMI-A-1=auto:6500:3500 # change outputs in one commit
 serpantinum-gamma location 55.75 37.62                    # by the sun at this place
 serpantinum-gamma fallback 06:30 19:00                    # or, without a location, by the clock
 serpantinum-gamma status -o eDP-1
@@ -57,6 +59,8 @@ The bus name and the interface are both `org.serpantinum.Gamma`. `/` controls ev
 | `UpdateTemperature` | method `n` | adds a delta |
 | `UpdateBrightness`, `UpdateGamma` | method `d` | adds a delta |
 | `ToggleInverted` | method | |
+| `Reset` | method | neutral temperature, full brightness, gamma 1, not inverted, schedule off |
+| `Apply` | method `a(syqq)` | batch-apply `(output, mode, first, second)` entries atomically |
 
 - Output names become path elements with every character other than a letter or digit replaced
   by `_`, so `eDP-1` is `/outputs/eDP_1`.
@@ -87,6 +91,8 @@ busctl --user set-property org.serpantinum.Gamma /outputs/HDMI_A_1 org.serpantin
 | `DayTemperature`, `NightTemperature` | property `q` | default 6500 and 4000 K |
 | `SetLocation` | method `dd` | latitude −90..90 and longitude −180..180, in degrees |
 | `ClearLocation` | method | back to the fallback times |
+| `SetPlan` | method `bqq` | atomically set `Auto`, `DayTemperature`, and `NightTemperature` (0 keeps current) |
+| `SetFallback` | method `qq` | atomically set `FallbackDayStart` and `FallbackNightStart` |
 | `FallbackDayStart`, `FallbackNightStart` | property `q` | minutes after local midnight, default 420 (07:00) and 1140 (19:00) |
 | `HasLocation`, `Latitude`, `Longitude` | read-only `b`, `d`, `d` | 0 without a location |
 | `Sunrise`, `Sunset` | read-only `t` | today's, in Unix seconds; 0 without a location or on a day without one |

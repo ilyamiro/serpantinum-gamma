@@ -26,12 +26,15 @@ session bus, and the commands below use it.
 Commands:
   start                     Start the daemon in the background unless it is running
   quit                      Stop the daemon; the compositor restores normal colours
+  running                   Exit 0 if the daemon is running, 1 otherwise
   status [-o OUTPUT]        Show the colour and the schedule; fails if the daemon is not running
   set [-o OUTPUT] [--temperature K] [--brightness 0-1] [--gamma G] [--inverted on|off]
                             Change the colour; a temperature turns the schedule off
   reset [-o OUTPUT]         Neutral temperature, full brightness, gamma 1, not inverted
   auto on|off [-o OUTPUT] [--day K] [--night K]
                             Follow the day and night schedule, or stop following it
+  apply [--location LAT,LON|clear] [--fallback DAY,NIGHT] SPEC...
+                            Change outputs at once (SPEC is [OUTPUT=]TEMP|auto:[DAY:]NIGHT|reset)
   location LAT LON          Follow the sun at this place, in degrees
   location clear            Use the fallback times instead
   fallback DAY NIGHT        Times the fades to day and to night start, as HH:MM
@@ -102,6 +105,7 @@ struct Subcommand {
 const COMMANDS: &[Subcommand] = &[
     Subcommand { name: "start", options: &[], run: start },
     Subcommand { name: "quit", options: &[], run: quit },
+    Subcommand { name: "running", options: &[], run: is_running },
     Subcommand { name: "status", options: &["--output"], run: status },
     Subcommand {
         name: "set",
@@ -110,6 +114,7 @@ const COMMANDS: &[Subcommand] = &[
     },
     Subcommand { name: "reset", options: &["--output"], run: reset },
     Subcommand { name: "auto", options: &["--output", "--day", "--night"], run: auto },
+    Subcommand { name: "apply", options: &["--location", "--fallback"], run: apply },
     Subcommand { name: "location", options: &[], run: location },
     Subcommand { name: "fallback", options: &[], run: fallback },
 ];
@@ -353,16 +358,68 @@ fn set(parsed: &Parsed) -> Result<()> {
     Ok(())
 }
 
+fn is_unknown_method(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::MethodError(name, _, _) if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod")
+}
+
+fn is_running(parsed: &Parsed) -> Result<()> {
+    parsed.words::<0>()?;
+    let conn = connect()?;
+    if running(&conn)? { Ok(()) } else { Err(Error::Quiet) }
+}
+
+fn parse_spec(spec: &str) -> Result<(String, u8, u16, u16)> {
+    let (output, action) = match spec.split_once('=') {
+        Some((output, action)) => (output, action),
+        None => ("", spec),
+    };
+    if action == "reset" {
+        return Ok((output.to_owned(), 0, 0, 0));
+    }
+    if let Some(rest) = action.strip_prefix("auto:") {
+        let (day, night) = match rest.split_once(':') {
+            Some((day, night)) => (number::<u16>(day, "day temperature")?, number::<u16>(night, "night temperature")?),
+            None => (0, number::<u16>(rest, "night temperature")?),
+        };
+        return Ok((output.to_owned(), 2, day, night));
+    }
+    let temp = number::<u16>(action, "temperature")?;
+    Ok((output.to_owned(), 1, temp, 0))
+}
+
+fn parse_location_opt(value: &str) -> Result<Option<(f64, f64)>> {
+    if value == "clear" {
+        return Ok(None);
+    }
+    let Some((lat, lon)) = value.split_once(',') else {
+        return Err(usage("--location takes LAT,LON or clear"));
+    };
+    Ok(Some((number::<f64>(lat, "latitude")?, number::<f64>(lon, "longitude")?)))
+}
+
+fn parse_fallback_opt(value: &str) -> Result<(u16, u16)> {
+    let Some((day, night)) = value.split_once(',') else {
+        return Err(usage("--fallback takes DAY,NIGHT as HH:MM,HH:MM"));
+    };
+    Ok((clock_minutes(day)?, clock_minutes(night)?))
+}
+
 fn reset(parsed: &Parsed) -> Result<()> {
     parsed.words::<0>()?;
     let conn = daemon()?;
     let path = target(&conn, parsed.get("--output"))?;
     let color = proxy(&conn, &path, INTERFACE)?;
-    color.set_property("Temperature", NEUTRAL_TEMP)?;
-    color.set_property("Brightness", 1.0)?;
-    color.set_property("Gamma", 1.0)?;
-    color.set_property("Inverted", false)?;
-    Ok(())
+    match color.call_method("Reset", &()) {
+        Ok(_) => Ok(()),
+        Err(error) if is_unknown_method(&error) => {
+            color.set_property("Temperature", NEUTRAL_TEMP)?;
+            color.set_property("Brightness", 1.0)?;
+            color.set_property("Gamma", 1.0)?;
+            color.set_property("Inverted", false)?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn auto(parsed: &Parsed) -> Result<()> {
@@ -374,13 +431,68 @@ fn auto(parsed: &Parsed) -> Result<()> {
     let conn = daemon()?;
     let path = target(&conn, parsed.get("--output"))?;
     let schedule = proxy(&conn, &path, SCHEDULE_INTERFACE)?;
-    if let Some(value) = day {
-        schedule.set_property("DayTemperature", value)?;
+    match schedule.call_method("SetPlan", &(state, day.unwrap_or(0), night.unwrap_or(0))) {
+        Ok(_) => Ok(()),
+        Err(error) if is_unknown_method(&error) => {
+            if let Some(value) = day {
+                schedule.set_property("DayTemperature", value)?;
+            }
+            if let Some(value) = night {
+                schedule.set_property("NightTemperature", value)?;
+            }
+            schedule.set_property("Auto", state)?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
     }
-    if let Some(value) = night {
-        schedule.set_property("NightTemperature", value)?;
+}
+
+fn apply(parsed: &Parsed) -> Result<()> {
+    let location_opt = parsed.get("--location").map(parse_location_opt).transpose()?;
+    let fallback_opt = parsed.get("--fallback").map(parse_fallback_opt).transpose()?;
+    let entries: Vec<_> = parsed.words.iter().map(|spec| parse_spec(spec)).collect::<Result<_>>()?;
+    if location_opt.is_none() && fallback_opt.is_none() && entries.is_empty() {
+        return Err(usage("apply needs at least one SPEC, --location or --fallback"));
     }
-    schedule.set_property("Auto", state)?;
+
+    let conn = daemon()?;
+    if location_opt.is_some() || fallback_opt.is_some() {
+        let schedule = proxy(&conn, "/", SCHEDULE_INTERFACE)?;
+        if let Some(place) = location_opt {
+            match place {
+                Some(place) => schedule.call_method("SetLocation", &place)?,
+                None => schedule.call_method("ClearLocation", &())?,
+            };
+        }
+        if let Some((day, night)) = fallback_opt {
+            match schedule.call_method("SetFallback", &(day, night)) {
+                Ok(_) => {}
+                Err(error) if is_unknown_method(&error) => {
+                    schedule.set_property("FallbackDayStart", day)?;
+                    schedule.set_property("FallbackNightStart", night)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    if !entries.is_empty() {
+        let color = proxy(&conn, "/", INTERFACE)?;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match color.call_method("Apply", &(&entries,)) {
+                Ok(_) => break,
+                Err(zbus::Error::MethodError(name, Some(msg), _))
+                    if name.as_str() == "org.freedesktop.DBus.Error.Failed"
+                        && msg.contains("is not connected")
+                        && Instant::now() < deadline =>
+                {
+                    sleep(POLL);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -404,9 +516,15 @@ fn fallback(parsed: &Parsed) -> Result<()> {
     let (day, night) = (clock_minutes(day)?, clock_minutes(night)?);
     let conn = daemon()?;
     let schedule = proxy(&conn, "/", SCHEDULE_INTERFACE)?;
-    schedule.set_property("FallbackDayStart", day)?;
-    schedule.set_property("FallbackNightStart", night)?;
-    Ok(())
+    match schedule.call_method("SetFallback", &(day, night)) {
+        Ok(_) => Ok(()),
+        Err(error) if is_unknown_method(&error) => {
+            schedule.set_property("FallbackDayStart", day)?;
+            schedule.set_property("FallbackNightStart", night)?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(test)]
@@ -485,5 +603,24 @@ mod tests {
         assert!(on_off("on", "x").ok().unwrap());
         assert!(!on_off("false", "x").ok().unwrap());
         assert!(on_off("sometimes", "x").is_err());
+    }
+
+    #[test]
+    fn apply_specs_and_options_parse() {
+        assert_eq!(parse_spec("reset").ok(), Some(("".into(), 0, 0, 0)));
+        assert_eq!(parse_spec("eDP-1=reset").ok(), Some(("eDP-1".into(), 0, 0, 0)));
+        assert_eq!(parse_spec("4500").ok(), Some(("".into(), 1, 4500, 0)));
+        assert_eq!(parse_spec("HDMI-A-1=3800").ok(), Some(("HDMI-A-1".into(), 1, 3800, 0)));
+        assert_eq!(parse_spec("eDP-1=auto:3500").ok(), Some(("eDP-1".into(), 2, 0, 3500)));
+        assert_eq!(parse_spec("eDP-1=auto:6500:3500").ok(), Some(("eDP-1".into(), 2, 6500, 3500)));
+        assert!(parse_spec("eDP-1=warm").is_err());
+        assert!(parse_spec("eDP-1=auto:warm").is_err());
+
+        assert_eq!(parse_location_opt("clear").ok(), Some(None));
+        assert_eq!(parse_location_opt("-33.9,151.2").ok(), Some(Some((-33.9, 151.2))));
+        assert!(parse_location_opt("bad").is_err());
+
+        assert_eq!(parse_fallback_opt("06:30,19:00").ok(), Some((390, 1140)));
+        assert!(parse_fallback_opt("06:30").is_err());
     }
 }
