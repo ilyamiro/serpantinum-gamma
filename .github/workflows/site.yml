@@ -1,0 +1,23 @@
+name: Site
+
+on:
+  push:
+    branches: [master]
+    paths: [CHANGELOG.md]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  redeploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Redeploy serpantinum.dev
+        env:
+          GH_TOKEN: ${{ secrets.SITE_DEPLOY_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::SITE_DEPLOY_TOKEN is not set"
+            exit 1
+          fi
+          gh workflow run deploy-site.yml --repo ilyamiro/serpantinum --ref master
